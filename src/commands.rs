@@ -130,11 +130,15 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
             .map(|m| m.last_fetched_at.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "never".to_string());
 
-        // Truncate name if too long
-        let display_name = if name.len() > 38 {
-            format!("{}...", &name[..35])
-        } else {
-            name
+        // Truncate name safely on char boundaries
+        let display_name = {
+            const MAX_CHARS: usize = 38;
+            if name.chars().count() > MAX_CHARS {
+                let truncated: String = name.chars().take(MAX_CHARS - 3).collect();
+                format!("{}...", truncated)
+            } else {
+                name
+            }
         };
 
         println!("{:<40} | {:>15} | {}", display_name, chat_id, last_fetched);
