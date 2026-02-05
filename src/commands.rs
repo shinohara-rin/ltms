@@ -333,7 +333,7 @@ fn format_tl_message(msg: &tl::enums::Message) -> Option<(i32, i32, String)> {
 }
 
 /// Fetch command: download messages for a chat using the takeout/export API
-pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
+pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64, count: u32) -> Result<()> {
     // Resolve chat by iterating dialogs
     let chat = find_chat_by_id(client, chat_id)
         .await
@@ -359,6 +359,12 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
         eprintln!("Total messages in chat: {}", t);
     }
 
+    // Validate count and convert to usize for comparisons
+    if count == 0 {
+        bail!("Count must be at least 1");
+    }
+    let limit = count as usize;
+
     // Init takeout session
     eprintln!("Initializing takeout session...");
     let takeout_id = init_takeout(client).await?;
@@ -366,6 +372,8 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
 
     // Fetch messages in batches (newest → oldest)
     let mut new_messages: Vec<String> = Vec::new();
+    let mut text_fetched: usize = 0;
+    let mut limit_reached = false;
     let mut newest_id: i32 = last_message_id;
     let mut offset_id: i32 = 0; // 0 = start from newest
     let mut progress = Progress::new(total);
@@ -386,6 +394,12 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
             break;
         }
 
+        // Check if we've already reached the limit before processing this batch
+        if text_fetched >= limit {
+            limit_reached = true;
+            break;
+        }
+
         let mut batch_last_id = offset_id;
         for msg in &messages {
             if let Some((msg_id, date, formatted)) = format_tl_message(msg) {
@@ -399,6 +413,12 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
                 }
 
                 batch_last_id = msg_id;
+                // Count towards text limit
+                if text_fetched >= limit {
+                    limit_reached = true;
+                    break;
+                }
+                text_fetched += 1;
                 new_messages.push(formatted);
 
                 // Update progress with timestamp
@@ -422,13 +442,17 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
             }
         }
 
-        if !has_more || batch_last_id == offset_id {
+        if limit_reached || !has_more || batch_last_id == offset_id {
             break;
         }
         offset_id = batch_last_id;
     }
 
     progress.finish();
+
+    if limit_reached {
+        eprintln!("Limit reached: fetched {} text messages (limit: {})", text_fetched, limit);
+    }
 
     // Finish takeout session
     finish_takeout(client, takeout_id, true).await;

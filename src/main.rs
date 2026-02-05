@@ -24,6 +24,9 @@ enum Commands {
     Fetch {
         /// Chat ID to fetch messages from
         chat_id: i64,
+        /// Maximum number of text messages to fetch (0 = invalid, must be >= 1)
+        #[arg(short = 'c', long = "count", default_value_t = 2000)]
+        count: u32,
     },
     /// Search stored chats using ripgrep
     Search {
@@ -48,9 +51,9 @@ async fn main() -> Result<()> {
             let client = client::connect(&paths.session_file).await?;
             commands::list(&client, &paths).await?;
         }
-        Commands::Fetch { chat_id } => {
+        Commands::Fetch { chat_id, count } => {
             let client = client::connect(&paths.session_file).await?;
-            commands::fetch(&client, &paths, chat_id).await?;
+            commands::fetch(&client, &paths, chat_id, count).await?;
         }
         Commands::Search { pattern, chat_id } => {
             commands::search(&paths, &pattern, chat_id)?;
