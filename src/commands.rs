@@ -1,34 +1,20 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
-use grammers_client::types::{Chat, Message};
+use grammers_client::types::Chat;
 use grammers_client::Client;
+use grammers_tl_types as tl;
 use unicode_width::UnicodeWidthStr;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, ChatMeta, Paths};
 
-/// Format a message for the text file (ripgrep-friendly)
-fn format_message(msg: &Message) -> String {
-    let timestamp = Utc.timestamp_opt(msg.date().timestamp(), 0)
-        .single()
-        .unwrap_or_else(Utc::now);
-    
-    let sender_name = msg
-        .sender()
-        .map(|s| match s {
-            Chat::User(u) => u.first_name().to_string(),
-            Chat::Group(g) => g.title().to_string(),
-            Chat::Channel(c) => c.title().to_string(),
-        })
-        .unwrap_or_else(|| "Unknown".to_string());
-
-    let text = msg.text().replace('\n', " "); // Single line for grep
-
-    format!("[{}] {}: {}", timestamp.format("%Y-%m-%dT%H:%M:%SZ"), sender_name, text)
-}
+/// Minimum interval between API requests to avoid rate limiting
+const HISTORY_INTERVAL: Duration = Duration::from_millis(500);
+/// Number of messages to fetch per batch
+const BATCH_LIMIT: i32 = 100;
 
 /// Truncate a string to fit in `max_width` display cells (unicode-aware), adding "..." if trimmed.
 fn truncate_display_width(s: &str, max_width: usize) -> String {
@@ -68,17 +54,6 @@ impl Progress {
             start: now,
             last_update: now,
             last_timestamp: None,
-        }
-    }
-
-    fn update(&mut self, msg: &Message) {
-        self.fetched += 1;
-        self.last_timestamp = Utc.timestamp_opt(msg.date().timestamp(), 0).single();
-
-        // Update display every 250ms
-        if self.last_update.elapsed().as_millis() >= 250 {
-            self.print();
-            self.last_update = Instant::now();
         }
     }
 
@@ -176,7 +151,153 @@ async fn find_chat_by_id(client: &Client, chat_id: i64) -> Result<Chat> {
     bail!("Chat with ID {} not found. Run 'ltms list' to see available chats.", chat_id)
 }
 
-/// Fetch command: download messages for a chat
+/// Get the InputPeer for a chat (needed for raw API calls)
+fn chat_to_input_peer(chat: &Chat) -> tl::enums::InputPeer {
+    match chat {
+        Chat::User(u) => tl::types::InputPeerUser {
+            user_id: u.id(),
+            access_hash: u.pack().access_hash.unwrap_or(0),
+        }
+        .into(),
+        Chat::Group(g) => tl::types::InputPeerChat {
+            chat_id: g.id(),
+        }
+        .into(),
+        Chat::Channel(c) => tl::types::InputPeerChannel {
+            channel_id: c.id(),
+            access_hash: c.pack().access_hash.unwrap_or(0),
+        }
+        .into(),
+    }
+}
+
+/// Get total message count for a chat via lightweight GetHistory(limit=1)
+async fn get_total_count(client: &Client, peer: &tl::enums::InputPeer) -> Result<Option<usize>> {
+    let result = client
+        .invoke(&tl::functions::messages::GetHistory {
+            peer: peer.clone(),
+            offset_id: 0,
+            offset_date: 0,
+            add_offset: 0,
+            limit: 1,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        })
+        .await;
+
+    match result {
+        Ok(tl::enums::messages::Messages::Slice(slice)) => Ok(Some(slice.count as usize)),
+        Ok(tl::enums::messages::Messages::ChannelMessages(cm)) => Ok(Some(cm.count as usize)),
+        Ok(tl::enums::messages::Messages::Messages(m)) => Ok(Some(m.messages.len())),
+        _ => Ok(None),
+    }
+}
+
+/// Init a takeout session for bulk export
+async fn init_takeout(client: &Client) -> Result<i64> {
+    let takeout = client
+        .invoke(&tl::functions::account::InitTakeoutSession {
+            contacts: false,
+            message_users: true,
+            message_chats: true,
+            message_megagroups: true,
+            message_channels: true,
+            files: false,
+            file_max_size: None,
+        })
+        .await
+        .context("Failed to init takeout session")?;
+
+    match takeout {
+        tl::enums::account::Takeout::Takeout(t) => Ok(t.id),
+    }
+}
+
+/// Finish a takeout session
+async fn finish_takeout(client: &Client, takeout_id: i64, success: bool) {
+    let _ = client
+        .invoke(&tl::functions::InvokeWithTakeout {
+            takeout_id,
+            query: tl::functions::account::FinishTakeoutSession { success },
+        })
+        .await;
+}
+
+/// Fetch message history via takeout API with rate limiting
+async fn fetch_history_batch(
+    client: &Client,
+    takeout_id: i64,
+    peer: &tl::enums::InputPeer,
+    offset_id: i32,
+    min_id: i32,
+) -> Result<(Vec<tl::enums::Message>, bool)> {
+    let result = client
+        .invoke(&tl::functions::InvokeWithTakeout {
+            takeout_id,
+            query: tl::functions::messages::GetHistory {
+                peer: peer.clone(),
+                offset_id,
+                offset_date: 0,
+                add_offset: 0,
+                limit: BATCH_LIMIT,
+                max_id: 0,
+                min_id,
+                hash: 0,
+            },
+        })
+        .await
+        .context("Failed to fetch message history")?;
+
+    let messages = match result {
+        tl::enums::messages::Messages::Messages(m) => (m.messages, false),
+        tl::enums::messages::Messages::Slice(s) => {
+            let has_more = s.messages.len() == BATCH_LIMIT as usize;
+            (s.messages, has_more)
+        }
+        tl::enums::messages::Messages::ChannelMessages(cm) => {
+            let has_more = cm.messages.len() == BATCH_LIMIT as usize;
+            (cm.messages, has_more)
+        }
+        tl::enums::messages::Messages::NotModified(_) => (vec![], false),
+    };
+
+    Ok(messages)
+}
+
+/// Extract text content and metadata from a raw TL message
+fn format_tl_message(msg: &tl::enums::Message) -> Option<(i32, i32, String)> {
+    match msg {
+        tl::enums::Message::Message(m) => {
+            let text = m.message.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let timestamp = Utc
+                .timestamp_opt(m.date as i64, 0)
+                .single()
+                .unwrap_or_else(Utc::now);
+
+            // Use from_id to determine sender name (simplified: just show peer type + id)
+            let sender = match &m.from_id {
+                Some(tl::enums::Peer::User(u)) => format!("user:{}", u.user_id),
+                Some(tl::enums::Peer::Chat(c)) => format!("chat:{}", c.chat_id),
+                Some(tl::enums::Peer::Channel(c)) => format!("channel:{}", c.channel_id),
+                None => "Unknown".to_string(),
+            };
+
+            let line = text.replace('\n', " ");
+            Some((
+                m.id,
+                m.date,
+                format!("[{}] {}: {}", timestamp.format("%Y-%m-%dT%H:%M:%SZ"), sender, line),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Fetch command: download messages for a chat using the takeout/export API
 pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
     // Resolve chat by iterating dialogs
     let chat = find_chat_by_id(client, chat_id)
@@ -184,6 +305,7 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
         .with_context(|| format!("Failed to find chat ID: {}", chat_id))?;
 
     let chat_name = chat.name().to_string();
+    let peer = chat_to_input_peer(&chat);
     eprintln!("Fetching messages from: {} ({})", chat_name, chat_id);
 
     // Load existing meta
@@ -196,45 +318,86 @@ pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64) -> Result<()> {
         eprintln!("Full sync (no previous data)");
     }
 
-    // Try to get total message count for progress
-    let total = {
-        let mut iter = client.iter_messages(&chat);
-        iter.total().await.ok()
-    };
-
+    // Get total message count for progress
+    let total = get_total_count(client, &peer).await?;
     if let Some(t) = total {
         eprintln!("Total messages in chat: {}", t);
     }
 
-    // Collect new messages (newest first from API)
+    // Init takeout session
+    eprintln!("Initializing takeout session...");
+    let takeout_id = init_takeout(client).await?;
+    eprintln!("Takeout session started (id: {})", takeout_id);
+
+    // Fetch messages in batches (newest → oldest)
     let mut new_messages: Vec<String> = Vec::new();
     let mut newest_id: i32 = last_message_id;
+    let mut offset_id: i32 = 0; // 0 = start from newest
     let mut progress = Progress::new(total);
+    let mut last_request = Instant::now();
 
-    let mut messages = client.iter_messages(&chat);
+    loop {
+        // Rate limiting: ensure minimum interval between requests
+        let elapsed = last_request.elapsed();
+        if elapsed < HISTORY_INTERVAL {
+            tokio::time::sleep(HISTORY_INTERVAL - elapsed).await;
+        }
+        last_request = Instant::now();
 
-    while let Some(msg) = messages.next().await? {
-        let msg_id = msg.id();
+        let (messages, has_more) =
+            fetch_history_batch(client, takeout_id, &peer, offset_id, last_message_id).await?;
 
-        // Stop when we reach already-fetched messages
-        if msg_id <= last_message_id {
+        if messages.is_empty() {
             break;
         }
 
-        // Track newest message ID
-        if msg_id > newest_id {
-            newest_id = msg_id;
+        let mut batch_last_id = offset_id;
+        for msg in &messages {
+            if let Some((msg_id, date, formatted)) = format_tl_message(msg) {
+                // Stop at already-fetched boundary
+                if msg_id <= last_message_id {
+                    continue;
+                }
+
+                if msg_id > newest_id {
+                    newest_id = msg_id;
+                }
+
+                batch_last_id = msg_id;
+                new_messages.push(formatted);
+
+                // Update progress with timestamp
+                progress.fetched += 1;
+                progress.last_timestamp = Utc.timestamp_opt(date as i64, 0).single();
+                if progress.last_update.elapsed().as_millis() >= 250 {
+                    progress.print();
+                    progress.last_update = Instant::now();
+                }
+            } else {
+                // Non-text message, still track ID for offset
+                if let tl::enums::Message::Message(m) = msg {
+                    batch_last_id = m.id;
+                    // Count towards progress even if no text
+                    progress.fetched += 1;
+                    if progress.last_update.elapsed().as_millis() >= 250 {
+                        progress.print();
+                        progress.last_update = Instant::now();
+                    }
+                }
+            }
         }
 
-        // Only store non-empty text messages
-        if !msg.text().is_empty() {
-            new_messages.push(format_message(&msg));
+        if !has_more || batch_last_id == offset_id {
+            break;
         }
-
-        progress.update(&msg);
+        offset_id = batch_last_id;
     }
 
     progress.finish();
+
+    // Finish takeout session
+    finish_takeout(client, takeout_id, true).await;
+    eprintln!("Takeout session finished.");
 
     if new_messages.is_empty() {
         eprintln!("No new messages to fetch.");

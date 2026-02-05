@@ -576,6 +576,7 @@ dependencies = [
  "dotenvy",
  "grammers-client",
  "grammers-session",
+ "grammers-tl-types",
  "serde",
  "serde_json",
  "tokio",
