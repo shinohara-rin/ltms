@@ -21,20 +21,27 @@ pub struct Paths {
 
 impl Paths {
     pub fn new() -> Result<Self> {
-        // Store data alongside the binary directory
-        let exe_dir = std::env::current_exe()
-            .context("Failed to determine executable path")?
-            .parent()
-            .context("Executable has no parent directory")?
-            .to_path_buf();
+        // Store data in ltms_store/ under the current working directory
+        let cwd = std::env::current_dir()
+            .context("Failed to determine current directory")?;
 
-        let data_dir = exe_dir.join("ltms_store");
+        // Allow override via LTMS_STORE_DIR; fallback to cwd/ltms_store
+        let data_dir = std::env::var("LTMS_STORE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| cwd.join("ltms_store"));
+
+        // Ensure base directory exists
+        fs::create_dir_all(&data_dir)
+            .context("Failed to create data directory")?;
+
         let session_file = data_dir.join("session.bin");
         let chats_dir = data_dir.join("chats");
 
-        // Ensure directories exist
-        fs::create_dir_all(&data_dir)
-            .context("Failed to create data directory")?;
+        // Ensure parents exist explicitly (some filesystems/symlinks can be tricky)
+        if let Some(parent) = session_file.parent() {
+            fs::create_dir_all(parent)
+                .context("Failed to create session parent directory")?;
+        }
         fs::create_dir_all(&chats_dir)
             .context("Failed to create chats directory")?;
 

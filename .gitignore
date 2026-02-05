@@ -1,3 +1,5 @@
 /target/
 ltms_store/
 *.log
+.env
+.vscode/launch.json

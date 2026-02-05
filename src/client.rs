@@ -1,15 +1,19 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use grammers_client::{Client, Config, InitParams, SignInError};
 use grammers_session::Session;
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::fs;
+use dotenvy::dotenv;
 
 const API_ID_ENV: &str = "LTMS_API_ID";
 const API_HASH_ENV: &str = "LTMS_API_HASH";
 
 /// Get API credentials from environment or prompt user
 fn get_api_credentials() -> Result<(i32, String)> {
+    // Load .env if present
+    let _ = dotenv();
+
     let api_id = match std::env::var(API_ID_ENV) {
         Ok(val) => val.parse::<i32>().context("Invalid API_ID")?,
         Err(_) => {
@@ -86,12 +90,21 @@ pub async fn login(session_file: &Path) -> Result<Client> {
 
     // Save session
     if let Some(parent) = session_file.parent() {
-        fs::create_dir_all(parent).context("Failed to create session directory")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create session directory: {:?}", parent))?;
+        if !parent.exists() {
+            bail!("Session directory still missing after creation attempt: {:?}", parent);
+        }
     }
-    client
+    eprintln!("Saving session to {:?}", session_file);
+
+    // Serialize to bytes and write manually to avoid any atomic-rename quirks
+    let session_bytes = client
         .session()
-        .save_to_file(session_file)
-        .context("Failed to save session")?;
+        .save();
+
+    fs::write(session_file, session_bytes)
+        .context("Failed to write session file")?;
 
     eprintln!("Session saved to {:?}", session_file);
 
