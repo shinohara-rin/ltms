@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use grammers_client::types::{Chat, Message};
 use grammers_client::Client;
+use unicode_width::UnicodeWidthStr;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -27,6 +28,26 @@ fn format_message(msg: &Message) -> String {
     let text = msg.text().replace('\n', " "); // Single line for grep
 
     format!("[{}] {}: {}", timestamp.format("%Y-%m-%dT%H:%M:%SZ"), sender_name, text)
+}
+
+/// Truncate a string to fit in `max_width` display cells (unicode-aware), adding "..." if trimmed.
+fn truncate_display_width(s: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+
+    let mut acc = String::new();
+    let mut width = 0;
+    for ch in s.chars() {
+        let w = UnicodeWidthStr::width(ch.to_string().as_str());
+        if width + w > max_width.saturating_sub(3) {
+            acc.push_str("...");
+            return acc;
+        }
+        acc.push(ch);
+        width += w;
+    }
+    acc
 }
 
 /// Progress tracker for fetch operations
@@ -117,8 +138,10 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
     let mut dialogs = client.iter_dialogs();
     let mut count = 0;
 
-    println!("{:<40} | {:>15} | {}", "Chat Name", "Chat ID", "Last Fetched");
-    println!("{}", "-".repeat(80));
+    const NAME_COL_WIDTH: usize = 40;
+
+    println!("{:<name_width$} | {:>15} | {}", "Chat Name", "Chat ID", "Last Fetched", name_width = NAME_COL_WIDTH);
+    println!("{}", "-".repeat(NAME_COL_WIDTH + 3 + 15 + 3 + "Last Fetched".len()));
 
     while let Some(dialog) = dialogs.next().await? {
         let chat = dialog.chat();
@@ -130,18 +153,10 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
             .map(|m| m.last_fetched_at.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "never".to_string());
 
-        // Truncate name safely on char boundaries
-        let display_name = {
-            const MAX_CHARS: usize = 38;
-            if name.chars().count() > MAX_CHARS {
-                let truncated: String = name.chars().take(MAX_CHARS - 3).collect();
-                format!("{}...", truncated)
-            } else {
-                name
-            }
-        };
-
-        println!("{:<40} | {:>15} | {}", display_name, chat_id, last_fetched);
+        // Truncate name safely on display width
+        let display_name = truncate_display_width(&name, NAME_COL_WIDTH);
+        let pad = NAME_COL_WIDTH.saturating_sub(UnicodeWidthStr::width(display_name.as_str()));
+        println!("{}{} | {:>15} | {}", display_name, " ".repeat(pad), chat_id, last_fetched);
         count += 1;
     }
 
