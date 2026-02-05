@@ -25,6 +25,14 @@ enum Commands {
         /// Chat ID to fetch messages from
         chat_id: i64,
     },
+    /// Search stored chats using ripgrep
+    Search {
+        /// Pattern to search for (passed to ripgrep)
+        pattern: String,
+        /// Optional chat ID to scope the search
+        #[arg(long)]
+        chat_id: Option<i64>,
+    },
 }
 
 #[tokio::main]
@@ -43,6 +51,9 @@ async fn main() -> Result<()> {
         Commands::Fetch { chat_id } => {
             let client = client::connect(&paths.session_file).await?;
             commands::fetch(&client, &paths, chat_id).await?;
+        }
+        Commands::Search { pattern, chat_id } => {
+            commands::search(&paths, &pattern, chat_id)?;
         }
     }
 

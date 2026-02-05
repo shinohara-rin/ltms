@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
+use std::process::Command;
 
 use crate::config::{self, ChatMeta, Paths};
 
@@ -136,6 +137,40 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
     }
 
     eprintln!("\nTotal: {} chats", count);
+    Ok(())
+}
+
+/// Search stored chats using ripgrep. If chat_id is Some, limit to that chat file; otherwise search all chats.
+pub fn search(paths: &Paths, pattern: &str, chat_id: Option<i64>) -> Result<()> {
+    let target_path = match chat_id {
+        Some(id) => paths.chat_file(id),
+        None => paths.chats_dir.clone(),
+    };
+
+    if !target_path.exists() {
+        bail!("Target path does not exist: {:?}", target_path);
+    }
+
+    eprintln!("Searching for '{}' in {:?}", pattern, target_path);
+
+    let status = Command::new("rg")
+        .arg("-i")
+        .arg(pattern)
+        .arg(&target_path)
+        .status()
+        .context("Failed to run ripgrep (is 'rg' installed?)")?;
+
+    match status.code() {
+        Some(0) => { /* matches found */ }
+        Some(1) => {
+            // ripgrep exits 1 when no matches are found
+            eprintln!("No matches found.");
+        }
+        _ => {
+            bail!("ripgrep exited with status: {}", status);
+        }
+    }
+
     Ok(())
 }
 
