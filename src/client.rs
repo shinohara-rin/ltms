@@ -3,6 +3,7 @@ use grammers_client::{Client, Config, InitParams, SignInError};
 use grammers_session::Session;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::fs;
 
 const API_ID_ENV: &str = "LTMS_API_ID";
 const API_HASH_ENV: &str = "LTMS_API_HASH";
@@ -84,6 +85,9 @@ pub async fn login(session_file: &Path) -> Result<Client> {
     }
 
     // Save session
+    if let Some(parent) = session_file.parent() {
+        fs::create_dir_all(parent).context("Failed to create session directory")?;
+    }
     client
         .session()
         .save_to_file(session_file)
