@@ -11,6 +11,19 @@ use std::time::{Duration, Instant};
 use std::process::Command;
 
 use crate::config::{self, ChatMeta, Paths};
+use std::io::BufRead;
+
+/// Count local messages for a chat
+fn count_local_messages(paths: &Paths, chat_id: i64) -> usize {
+    let chat_file = paths.chat_file(chat_id);
+    if !chat_file.exists() {
+        return 0;
+    }
+    match std::fs::File::open(&chat_file) {
+        Ok(file) => std::io::BufReader::new(file).lines().count(),
+        Err(_) => 0,
+    }
+}
 
 /// Minimum interval between API requests to avoid rate limiting
 const HISTORY_INTERVAL: Duration = Duration::from_millis(500);
@@ -115,9 +128,21 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
     let mut count = 0;
 
     const NAME_COL_WIDTH: usize = 40;
+    const MESSAGES_COL_WIDTH: usize = 15;
 
-    println!("{:<name_width$} | {:>15} | {}", "Chat Name", "Chat ID", "Last Fetched", name_width = NAME_COL_WIDTH);
-    println!("{}", "-".repeat(NAME_COL_WIDTH + 3 + 15 + 3 + "Last Fetched".len()));
+    println!(
+        "{:<name_width$} | {:>15} | {:>msg_width$} | {}",
+        "Chat Name",
+        "Chat ID",
+        "Messages",
+        "Last Fetched",
+        name_width = NAME_COL_WIDTH,
+        msg_width = MESSAGES_COL_WIDTH
+    );
+    println!(
+        "{}",
+        "-".repeat(NAME_COL_WIDTH + 3 + 15 + 3 + MESSAGES_COL_WIDTH + 3 + "Last Fetched".len())
+    );
 
     while let Some(dialog) = dialogs.next().await? {
         let chat = dialog.chat();
@@ -129,10 +154,24 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
             .map(|m| m.last_fetched_at.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "never".to_string());
 
+        // Get local and total message counts
+        let local_count = count_local_messages(paths, chat_id);
+        let peer = chat_to_input_peer(&chat);
+        let total_count = get_total_count(client, &peer).await.unwrap_or(None).unwrap_or(0);
+        let messages_str = format!("({}/{})", local_count, total_count);
+
         // Truncate name safely on display width
         let display_name = truncate_display_width(&name, NAME_COL_WIDTH);
         let pad = NAME_COL_WIDTH.saturating_sub(UnicodeWidthStr::width(display_name.as_str()));
-        println!("{}{} | {:>15} | {}", display_name, " ".repeat(pad), chat_id, last_fetched);
+        println!(
+            "{}{} | {:>15} | {:>msg_width$} | {}",
+            display_name,
+            " ".repeat(pad),
+            chat_id,
+            messages_str,
+            last_fetched,
+            msg_width = MESSAGES_COL_WIDTH
+        );
         count += 1;
     }
 
