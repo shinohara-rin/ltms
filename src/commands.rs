@@ -15,11 +15,8 @@ use std::io::BufRead;
 
 /// Count local messages for a chat
 fn count_local_messages(paths: &Paths, chat_id: i64) -> usize {
-    let chat_file = paths.chat_file(chat_id);
-    if !chat_file.exists() {
-        return 0;
-    }
-    match std::fs::File::open(&chat_file) {
+    let f = paths.chat_file(chat_id);
+    match std::fs::File::open(&f) {
         Ok(file) => std::io::BufReader::new(file).lines().count(),
         Err(_) => 0,
     }
@@ -32,147 +29,78 @@ const BATCH_LIMIT: i32 = 100;
 
 /// Truncate a string to fit in `max_width` display cells (unicode-aware), adding "..." if trimmed.
 fn truncate_display_width(s: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max_width {
-        return s.to_string();
-    }
-
-    let mut acc = String::new();
-    let mut width = 0;
-    for ch in s.chars() {
-        let w = UnicodeWidthStr::width(ch.to_string().as_str());
-        if width + w > max_width.saturating_sub(3) {
-            acc.push_str("...");
-            return acc;
-        }
-        acc.push(ch);
-        width += w;
-    }
-    acc
+    if UnicodeWidthStr::width(s) <= max_width { return s.to_string(); }
+    let mut w = 0;
+    s.chars()
+        .map_while(|c| { let cw = UnicodeWidthStr::width(c.to_string().as_str()); if w + cw > max_width.saturating_sub(3) { None } else { w += cw; Some(c) } })
+        .collect::<String>() + "..."
 }
 
 /// Progress tracker for fetch operations
-struct Progress {
-    fetched: usize,
-    total: Option<usize>,
-    start: Instant,
-    last_update: Instant,
-    last_timestamp: Option<DateTime<Utc>>,
-}
+struct Progress { fetched: usize, total: Option<usize>, start: Instant, last_update: Instant, last_timestamp: Option<DateTime<Utc>> }
 
 impl Progress {
-    fn new(total: Option<usize>) -> Self {
-        let now = Instant::now();
-        Self {
-            fetched: 0,
-            total,
-            start: now,
-            last_update: now,
-            last_timestamp: None,
-        }
-    }
-
+    fn new(total: Option<usize>) -> Self { let now = Instant::now(); Self { fetched: 0, total, start: now, last_update: now, last_timestamp: None } }
     fn print(&self) {
-        let elapsed = self.start.elapsed().as_secs_f64();
-        let rate = if elapsed > 0.0 {
-            self.fetched as f64 / elapsed
-        } else {
-            0.0
-        };
-
-        let elapsed_str = format!(
-            "{:02}:{:02}",
-            (elapsed as u64) / 60,
-            (elapsed as u64) % 60
-        );
-
-        let last_ts = self
-            .last_timestamp
-            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-            .unwrap_or_else(|| "-".to_string());
-
-        let progress_str = match self.total {
-            Some(total) => format!(
-                "\r[fetch] {}/{} msgs | {:.0} msg/s | {} | last: {}",
-                self.fetched, total, rate, elapsed_str, last_ts
-            ),
-            None => format!(
-                "\r[fetch] {} msgs | {:.0} msg/s | {} | last: {}",
-                self.fetched, rate, elapsed_str, last_ts
-            ),
-        };
-
-        eprint!("{}", progress_str);
+        let e = self.start.elapsed().as_secs_f64();
+        let (e_str, ts) = (format!("{:02}:{:02}", e as u64 / 60, e as u64 % 60), self.last_timestamp.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_else(|| "-".to_string()));
+        let r = if e > 0.0 { self.fetched as f64 / e } else { 0.0 };
+        eprint!("\r[fetch] {}{} | {:.0} msg/s | {} | last: {}", self.fetched, self.total.map(|t| format!("/{}", t)).unwrap_or_default(), r, e_str, ts);
         io::stderr().flush().ok();
     }
-
-    fn finish(&self) {
-        self.print();
-        eprintln!(); // Newline after progress
-    }
+    fn finish(&self) { self.print(); eprintln!(); }
 }
 
 /// List command: show available chats
-pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
+pub async fn list(client: &Client, paths: &Paths, json: bool) -> Result<()> {
     eprintln!("Fetching dialogs...");
-
-    // Load existing meta files to show last_fetched_at
     let fetched_ids = config::list_fetched_chats(paths)?;
-    let mut meta_map: HashMap<i64, ChatMeta> = HashMap::new();
-    for id in fetched_ids {
-        if let Some(meta) = config::load_meta(paths, id)? {
-            meta_map.insert(id, meta);
-        }
-    }
+    let meta_map: HashMap<i64, ChatMeta> = fetched_ids.into_iter().filter_map(|id| config::load_meta(paths, id).ok().flatten().map(|m| (id, m))).collect();
 
     let mut dialogs = client.iter_dialogs();
+
+    #[derive(serde::Serialize)]
+    struct ChatInfo {
+        id: i64,
+        name: String,
+        local_count: usize,
+        total_count: usize,
+        last_fetched_at: String,
+    }
+
+    let mut chat_infos: Vec<ChatInfo> = Vec::new();
     let mut count = 0;
-
-    const NAME_COL_WIDTH: usize = 40;
-    const MESSAGES_COL_WIDTH: usize = 15;
-
-    println!(
-        "{:<name_width$} | {:>15} | {:>msg_width$} | {}",
-        "Chat Name",
-        "Chat ID",
-        "Messages",
-        "Last Fetched",
-        name_width = NAME_COL_WIDTH,
-        msg_width = MESSAGES_COL_WIDTH
-    );
-    println!(
-        "{}",
-        "-".repeat(NAME_COL_WIDTH + 3 + 15 + 3 + MESSAGES_COL_WIDTH + 3 + "Last Fetched".len())
-    );
 
     while let Some(dialog) = dialogs.next().await? {
         let chat = dialog.chat();
-        let chat_id = chat.id();
+        let id = chat.id();
         let name = chat.name().to_string();
+        let last_fetched = meta_map.get(&id).map(|m| m.last_fetched_at.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_else(|| "never".to_string());
+        let local = count_local_messages(paths, id);
+        let total = get_total_count(client, &chat_to_input_peer(&chat)).await.unwrap_or(None).unwrap_or(0);
 
-        let last_fetched = meta_map
-            .get(&chat_id)
-            .map(|m| m.last_fetched_at.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "never".to_string());
-
-        // Get local and total message counts
-        let local_count = count_local_messages(paths, chat_id);
-        let peer = chat_to_input_peer(&chat);
-        let total_count = get_total_count(client, &peer).await.unwrap_or(None).unwrap_or(0);
-        let messages_str = format!("({}/{})", local_count, total_count);
-
-        // Truncate name safely on display width
-        let display_name = truncate_display_width(&name, NAME_COL_WIDTH);
-        let pad = NAME_COL_WIDTH.saturating_sub(UnicodeWidthStr::width(display_name.as_str()));
-        println!(
-            "{}{} | {:>15} | {:>msg_width$} | {}",
-            display_name,
-            " ".repeat(pad),
-            chat_id,
-            messages_str,
-            last_fetched,
-            msg_width = MESSAGES_COL_WIDTH
-        );
+        chat_infos.push(ChatInfo {
+            id,
+            name,
+            local_count: local,
+            total_count: total,
+            last_fetched_at: last_fetched,
+        });
         count += 1;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string(&chat_infos)?);
+    } else {
+        const NAME_W: usize = 40;
+        const MSG_W: usize = 15;
+        println!("{:<NAME_W$} | {:>15} | {:>MSG_W$} | {}", "Chat Name", "Chat ID", "Messages", "Last Fetched");
+        println!("{}", "-".repeat(NAME_W + 3 + 15 + 3 + MSG_W + 3 + "Last Fetched".len()));
+
+        for info in &chat_infos {
+            let display_name = truncate_display_width(&info.name, NAME_W);
+            println!("{}{} | {:>15} | {:>MSG_W$} | {}", display_name, " ".repeat(NAME_W.saturating_sub(UnicodeWidthStr::width(display_name.as_str()))), info.id, format!("({}/{})", info.local_count, info.total_count), info.last_fetched_at.replace("T", " ").replace("Z", ""));
+        }
     }
 
     eprintln!("\nTotal: {} chats", count);
@@ -180,7 +108,7 @@ pub async fn list(client: &Client, paths: &Paths) -> Result<()> {
 }
 
 /// Search stored chats using ripgrep. If chat_id is Some, limit to that chat file; otherwise search all chats.
-pub fn search(paths: &Paths, pattern: &str, chat_id: Option<i64>) -> Result<()> {
+pub fn search(paths: &Paths, pattern: &str, chat_id: Option<i64>, json: bool) -> Result<()> {
     let target_path = match chat_id {
         Some(id) => paths.chat_file(id),
         None => paths.chats_dir.clone(),
@@ -192,192 +120,163 @@ pub fn search(paths: &Paths, pattern: &str, chat_id: Option<i64>) -> Result<()> 
 
     eprintln!("Searching for '{}' in {:?}", pattern, target_path);
 
-    let status = Command::new("rg")
-        .arg("-i")
-        .arg(pattern)
-        .arg(&target_path)
-        .status()
-        .context("Failed to run ripgrep (is 'rg' installed?)")?;
+    if json {
+        // JSON output: each line is a JSON object with file, line number, and content
+        let output = Command::new("rg")
+            .arg("-i")
+            .arg("--json")
+            .arg(pattern)
+            .arg(&target_path)
+            .output()
+            .context("Failed to run ripgrep (is 'rg' installed?)")?;
 
-    match status.code() {
-        Some(0) => { /* matches found */ }
-        Some(1) => {
-            // ripgrep exits 1 when no matches are found
-            eprintln!("No matches found.");
+        // ripgrep --json outputs one JSON object per line
+        if !output.stdout.is_empty() {
+            std::io::stdout().write_all(&output.stdout)?;
         }
-        _ => {
-            bail!("ripgrep exited with status: {}", status);
+
+        match output.status.code() {
+            Some(0) | Some(1) => Ok(()), // 0 = matches, 1 = no matches
+            _ => bail!("ripgrep exited with status: {}", output.status),
         }
+    } else {
+        let status = Command::new("rg")
+            .arg("-i")
+            .arg(pattern)
+            .arg(&target_path)
+            .status()
+            .context("Failed to run ripgrep (is 'rg' installed?)")?;
+
+        match status.code() {
+            Some(0) => { /* matches found */ }
+            Some(1) => {
+                // ripgrep exits 1 when no matches are found
+                eprintln!("No matches found.");
+            }
+            _ => {
+                bail!("ripgrep exited with status: {}", status);
+            }
+        }
+
+        Ok(())
     }
-
-    Ok(())
 }
 
-/// Find a chat by ID from dialogs
-async fn find_chat_by_id(client: &Client, chat_id: i64) -> Result<Chat> {
-    let mut dialogs = client.iter_dialogs();
-    while let Some(dialog) = dialogs.next().await? {
-        let chat = dialog.chat();
-        if chat.id() == chat_id {
-            return Ok(chat.clone());
+/// Find a chat by ID from dialogs (interactive if no id provided)
+async fn find_chat_by_id(client: &Client, paths: &Paths, chat_id: Option<i64>) -> Result<Chat> {
+    if let Some(id) = chat_id {
+        let mut dialogs = client.iter_dialogs();
+        while let Some(dialog) = dialogs.next().await? {
+            let chat = dialog.chat();
+            if chat.id() == id {
+                return Ok(chat.clone());
+            }
         }
+        bail!("Chat with ID {} not found.", id)
+    } else {
+        // Interactive selection: show list and prompt
+        let fetched_ids = config::list_fetched_chats(paths)?;
+        let meta_map: HashMap<i64, ChatMeta> = fetched_ids.into_iter().filter_map(|id| config::load_meta(paths, id).ok().flatten().map(|m| (id, m))).collect();
+
+        let mut dialogs = client.iter_dialogs();
+        let mut chats: Vec<(i64, String)> = Vec::new();
+        while let Some(dialog) = dialogs.next().await? {
+            let chat = dialog.chat();
+            chats.push((chat.id(), chat.name().to_string()));
+        }
+
+        const NAME_W: usize = 40;
+        const ID_W: usize = 15;
+        println!("{:<NAME_W$} | {:>ID_W$} | {:>ID_W$}", "Chat Name", "Chat ID", "Messages");
+        println!("{}", "-".repeat(NAME_W + 3 + ID_W + 3 + ID_W));
+
+        for (id, name) in &chats {
+            let local = meta_map.get(id).map(|_| 0).unwrap_or(0);
+            println!("{:<NAME_W$} | {:>ID_W$} | {:>ID_W$}", truncate_display_width(name, NAME_W), id, format!("({}/?)", local));
+        }
+        eprintln!("\nSelect chat number:");
+
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let idx: usize = input.trim().parse()?;
+        let (id, name) = chats.get(idx).context("Invalid selection")?;
+        eprintln!("Selected: {} ({})", name, id);
+
+        let mut dialogs = client.iter_dialogs();
+        while let Some(dialog) = dialogs.next().await? {
+            let chat = dialog.chat();
+            if chat.id() == *id {
+                return Ok(chat.clone());
+            }
+        }
+        bail!("Chat not found")
     }
-    bail!("Chat with ID {} not found. Run 'ltms list' to see available chats.", chat_id)
 }
 
 /// Get the InputPeer for a chat (needed for raw API calls)
 fn chat_to_input_peer(chat: &Chat) -> tl::enums::InputPeer {
     match chat {
-        Chat::User(u) => tl::types::InputPeerUser {
-            user_id: u.id(),
-            access_hash: u.pack().access_hash.unwrap_or(0),
-        }
-        .into(),
-        Chat::Group(g) => tl::types::InputPeerChat {
-            chat_id: g.id(),
-        }
-        .into(),
-        Chat::Channel(c) => tl::types::InputPeerChannel {
-            channel_id: c.id(),
-            access_hash: c.pack().access_hash.unwrap_or(0),
-        }
-        .into(),
+        Chat::User(u) => tl::types::InputPeerUser { user_id: u.id(), access_hash: u.pack().access_hash.unwrap_or(0) }.into(),
+        Chat::Group(g) => tl::types::InputPeerChat { chat_id: g.id() }.into(),
+        Chat::Channel(c) => tl::types::InputPeerChannel { channel_id: c.id(), access_hash: c.pack().access_hash.unwrap_or(0) }.into(),
     }
 }
 
 /// Get total message count for a chat via lightweight GetHistory(limit=1)
 async fn get_total_count(client: &Client, peer: &tl::enums::InputPeer) -> Result<Option<usize>> {
-    let result = client
-        .invoke(&tl::functions::messages::GetHistory {
-            peer: peer.clone(),
-            offset_id: 0,
-            offset_date: 0,
-            add_offset: 0,
-            limit: 1,
-            max_id: 0,
-            min_id: 0,
-            hash: 0,
-        })
-        .await;
-
-    match result {
-        Ok(tl::enums::messages::Messages::Slice(slice)) => Ok(Some(slice.count as usize)),
-        Ok(tl::enums::messages::Messages::ChannelMessages(cm)) => Ok(Some(cm.count as usize)),
-        Ok(tl::enums::messages::Messages::Messages(m)) => Ok(Some(m.messages.len())),
-        _ => Ok(None),
-    }
+    let r = client.invoke(&tl::functions::messages::GetHistory { peer: peer.clone(), offset_id: 0, offset_date: 0, add_offset: 0, limit: 1, max_id: 0, min_id: 0, hash: 0 }).await;
+    Ok(match r {
+        Ok(tl::enums::messages::Messages::Slice(s)) => Some(s.count as usize),
+        Ok(tl::enums::messages::Messages::ChannelMessages(c)) => Some(c.count as usize),
+        Ok(tl::enums::messages::Messages::Messages(m)) => Some(m.messages.len()),
+        _ => None,
+    })
 }
 
 /// Init a takeout session for bulk export
 async fn init_takeout(client: &Client) -> Result<i64> {
-    let takeout = client
-        .invoke(&tl::functions::account::InitTakeoutSession {
-            contacts: false,
-            message_users: true,
-            message_chats: true,
-            message_megagroups: true,
-            message_channels: true,
-            files: false,
-            file_max_size: None,
-        })
-        .await
-        .context("Failed to init takeout session")?;
-
-    match takeout {
+    match client.invoke(&tl::functions::account::InitTakeoutSession { contacts: false, message_users: true, message_chats: true, message_megagroups: true, message_channels: true, files: false, file_max_size: None }).await.context("Failed to init takeout session")? {
         tl::enums::account::Takeout::Takeout(t) => Ok(t.id),
     }
 }
 
 /// Finish a takeout session
-async fn finish_takeout(client: &Client, takeout_id: i64, success: bool) {
-    let _ = client
-        .invoke(&tl::functions::InvokeWithTakeout {
-            takeout_id,
-            query: tl::functions::account::FinishTakeoutSession { success },
-        })
-        .await;
-}
+async fn finish_takeout(client: &Client, takeout_id: i64, success: bool) { let _ = client.invoke(&tl::functions::InvokeWithTakeout { takeout_id, query: tl::functions::account::FinishTakeoutSession { success } }).await; }
 
 /// Fetch message history via takeout API with rate limiting
-async fn fetch_history_batch(
-    client: &Client,
-    takeout_id: i64,
-    peer: &tl::enums::InputPeer,
-    offset_id: i32,
-    min_id: i32,
-) -> Result<(Vec<tl::enums::Message>, bool)> {
-    let result = client
-        .invoke(&tl::functions::InvokeWithTakeout {
-            takeout_id,
-            query: tl::functions::messages::GetHistory {
-                peer: peer.clone(),
-                offset_id,
-                offset_date: 0,
-                add_offset: 0,
-                limit: BATCH_LIMIT,
-                max_id: 0,
-                min_id,
-                hash: 0,
-            },
-        })
-        .await
-        .context("Failed to fetch message history")?;
-
-    let messages = match result {
-        tl::enums::messages::Messages::Messages(m) => (m.messages, false),
-        tl::enums::messages::Messages::Slice(s) => {
-            let has_more = s.messages.len() == BATCH_LIMIT as usize;
-            (s.messages, has_more)
-        }
-        tl::enums::messages::Messages::ChannelMessages(cm) => {
-            let has_more = cm.messages.len() == BATCH_LIMIT as usize;
-            (cm.messages, has_more)
-        }
-        tl::enums::messages::Messages::NotModified(_) => (vec![], false),
-    };
-
-    Ok(messages)
+async fn fetch_history_batch(client: &Client, takeout_id: i64, peer: &tl::enums::InputPeer, offset_id: i32, min_id: i32) -> Result<(Vec<tl::enums::Message>, bool)> {
+    let r = client.invoke(&tl::functions::InvokeWithTakeout { takeout_id, query: tl::functions::messages::GetHistory { peer: peer.clone(), offset_id, offset_date: 0, add_offset: 0, limit: BATCH_LIMIT, max_id: 0, min_id, hash: 0 } }).await.context("Failed to fetch message history")?;
+    match r {
+        tl::enums::messages::Messages::Messages(m) => Ok((m.messages, false)),
+        tl::enums::messages::Messages::Slice(s) => { let len = s.messages.len(); Ok((s.messages, len == BATCH_LIMIT as usize)) },
+        tl::enums::messages::Messages::ChannelMessages(c) => { let len = c.messages.len(); Ok((c.messages, len == BATCH_LIMIT as usize)) },
+        tl::enums::messages::Messages::NotModified(_) => Ok((vec![], false)),
+    }
 }
 
 /// Extract text content and metadata from a raw TL message
 fn format_tl_message(msg: &tl::enums::Message) -> Option<(i32, i32, String)> {
     match msg {
-        tl::enums::Message::Message(m) => {
-            let text = m.message.trim();
-            if text.is_empty() {
-                return None;
-            }
-            let timestamp = Utc
-                .timestamp_opt(m.date as i64, 0)
-                .single()
-                .unwrap_or_else(Utc::now);
-
-            // Use from_id to determine sender name (simplified: just show peer type + id)
+        tl::enums::Message::Message(m) if !m.message.trim().is_empty() => {
+            let ts = Utc.timestamp_opt(m.date as i64, 0).single().unwrap_or_else(Utc::now);
             let sender = match &m.from_id {
                 Some(tl::enums::Peer::User(u)) => format!("user:{}", u.user_id),
                 Some(tl::enums::Peer::Chat(c)) => format!("chat:{}", c.chat_id),
                 Some(tl::enums::Peer::Channel(c)) => format!("channel:{}", c.channel_id),
-                None => "Unknown".to_string(),
+                _ => "Unknown".to_string(),
             };
-
-            let line = text.replace('\n', " ");
-            Some((
-                m.id,
-                m.date,
-                format!("[{}] {}: {}", timestamp.format("%Y-%m-%dT%H:%M:%SZ"), sender, line),
-            ))
+            Some((m.id, m.date, format!("[{}] {}: {}", ts.format("%Y-%m-%dT%H:%M:%SZ"), sender, m.message.trim().replace('\n', " "))))
         }
         _ => None,
     }
 }
 
 /// Fetch command: download messages for a chat using the takeout/export API
-pub async fn fetch(client: &Client, paths: &Paths, chat_id: i64, count: u32) -> Result<()> {
-    // Resolve chat by iterating dialogs
-    let chat = find_chat_by_id(client, chat_id)
-        .await
-        .with_context(|| format!("Failed to find chat ID: {}", chat_id))?;
+pub async fn fetch(client: &Client, paths: &Paths, chat_id: Option<i64>, count: u32) -> Result<()> {
+    // Resolve chat by iterating dialogs (interactive if no id)
+    let chat = find_chat_by_id(client, paths, chat_id).await?;
 
+    let chat_id = chat.id();
     let chat_name = chat.name().to_string();
     let peer = chat_to_input_peer(&chat);
     eprintln!("Fetching messages from: {} ({})", chat_name, chat_id);

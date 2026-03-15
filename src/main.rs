@@ -16,17 +16,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Login to Telegram and save session
-    Login,
-    /// List available chats with their IDs and last fetch time
-    List,
-    /// Fetch messages from a chat (incremental if already fetched)
+    /// Fetch messages from a chat (incremental if already fetched). Without chat_id, shows chat list.
     Fetch {
-        /// Chat ID to fetch messages from
-        chat_id: i64,
-        /// Maximum number of text messages to fetch (0 = invalid, must be >= 1)
+        /// Chat ID to fetch messages from (optional - shows list if not provided)
+        #[arg()]
+        chat_id: Option<i64>,
+        /// Maximum number of text messages to fetch
         #[arg(short = 'c', long = "count", default_value_t = 2000)]
         count: u32,
+        /// Output as JSON for scripting (only for list mode)
+        #[arg(long)]
+        json: bool,
     },
     /// Search stored chats using ripgrep
     Search {
@@ -35,6 +35,9 @@ enum Commands {
         /// Optional chat ID to scope the search
         #[arg(long)]
         chat_id: Option<i64>,
+        /// Output as JSON for scripting
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -44,19 +47,17 @@ async fn main() -> Result<()> {
     let paths = config::Paths::new()?;
 
     match cli.command {
-        Commands::Login => {
-            client::login(&paths.session_file).await?;
+        Commands::Fetch { chat_id, count, json } => {
+            let client = client::connect_or_login(&paths.session_file).await?;
+            if chat_id.is_none() {
+                // No chat_id provided - show list
+                commands::list(&client, &paths, json).await?;
+            } else {
+                commands::fetch(&client, &paths, chat_id, count).await?;
+            }
         }
-        Commands::List => {
-            let client = client::connect(&paths.session_file).await?;
-            commands::list(&client, &paths).await?;
-        }
-        Commands::Fetch { chat_id, count } => {
-            let client = client::connect(&paths.session_file).await?;
-            commands::fetch(&client, &paths, chat_id, count).await?;
-        }
-        Commands::Search { pattern, chat_id } => {
-            commands::search(&paths, &pattern, chat_id)?;
+        Commands::Search { pattern, chat_id, json } => {
+            commands::search(&paths, &pattern, chat_id, json)?;
         }
     }
 
